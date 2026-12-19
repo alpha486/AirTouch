@@ -283,7 +283,6 @@ class VisionTrackingService : LifecycleService() {
             if (mode == TrackingMode.GAZE || mode == TrackingMode.HYBRID) {
                 faceLandmarker?.detectAsync(mpImage, nowMs)
             }
-            bitmap.recycle()
         } catch (t: Throwable) {
             Log.w(TAG, "Frame scartato durante inferenza locale", t)
         } finally {

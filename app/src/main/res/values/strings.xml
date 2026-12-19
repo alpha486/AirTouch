@@ -4,7 +4,7 @@
     <string name="accessibility_service_description">
         Consente il controllo completo senza tocco tramite movimenti delle dita e dello sguardo,
         agganciando il cursore agli elementi cliccabili e simulando tap, scroll e azioni di sistema.
-        Tutta l'elaborazione avviene localmente sul dispositivo.
+        Tutta l\'elaborazione avviene localmente sul dispositivo.
     </string>
     <string name="notification_channel_name">Tracking Hands-Free</string>
     <string name="notification_channel_desc">Mantiene attiva la fotocamera frontale per il cursore AirTouch.</string>

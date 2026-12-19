@@ -13,6 +13,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -30,6 +31,7 @@ import com.airtouch.pixel.tracking.AirTouchSettings
 import com.airtouch.pixel.tracking.GlobalNavAction
 import com.airtouch.pixel.tracking.TrackingMode
 import com.airtouch.pixel.tracking.TrackingSnapshot
+import java.util.Locale
 import kotlin.math.roundToInt
 
 data class PermissionStatus(
@@ -42,6 +44,7 @@ data class PermissionStatus(
         get() = cameraGranted && overlayGranted && accessibilityGranted
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DashboardScreen(
     settings: AirTouchSettings,
@@ -183,7 +186,7 @@ fun DashboardScreen(
 
                 LabeledSlider(
                     label = "Sensibilità",
-                    valueText = String.format("%.2fx", settings.sensitivity),
+                    valueText = String.format(Locale.US, "%.2fx", settings.sensitivity),
                     value = settings.sensitivity,
                     range = 0.6f..2.4f,
                     onValueChange = { onSettingsChange(settings.copy(sensitivity = it)) }

@@ -6,12 +6,12 @@ plugins {
 
 android {
     namespace = "com.airtouch.pixel"
-    compileSdk = 36
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.airtouch.pixel"
         minSdk = 31 // Android 12+ per Foreground Service e GPU delegate stabili
-        targetSdk = 36 // Android 16 (Baklava) — Pixel 10 Pro
+        targetSdk = 35 // Compatibile nativamente con Pixel 10 Pro (Android 16) e AGP 8.9.1
         versionCode = 1
         versionName = "1.0.0"
 
@@ -81,7 +81,6 @@ dependencies {
     implementation(libs.androidx.ui.graphics)
     implementation(libs.androidx.ui.tooling.preview)
     implementation(libs.androidx.material3)
-    implementation(libs.androidx.material.icons.extended)
     debugImplementation(libs.androidx.ui.tooling)
 
     // Persistenza parametri di calibrazione e sensibilità
@@ -95,9 +94,6 @@ dependencies {
 
     // MediaPipe Tasks Vision (HandLandmarker + FaceLandmarker on-device)
     implementation(libs.mediapipe.tasks.vision)
-
-    // Gestione permessi runtime in Compose
-    implementation(libs.accompanist.permissions)
 
     testImplementation(libs.junit)
 }

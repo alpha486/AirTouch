@@ -18,10 +18,15 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Configura Android SDK (API 36)
+      - name: Configura Android SDK (API 35)
         uses: android-actions/setup-android@v3
         with:
-          packages: platform-tools
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+
+      - name: Configura Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
 
       - name: Scarica automaticamente i modelli MediaPipe (.task)
         run: |
@@ -30,14 +35,10 @@ jobs:
             "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
           curl -fsSL -o app/src/main/assets/face_landmarker.task \
             "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+          ls -lh app/src/main/assets
 
-      - name: Genera Gradle Wrapper e compila APK debug
-        run: |
-          if [ ! -f ./gradlew ]; then
-            gradle wrapper --gradle-version 8.11.1
-          fi
-          chmod +x ./gradlew
-          ./gradlew assembleDebug --stacktrace --no-daemon
+      - name: Compila APK debug
+        run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Carica APK pronto per il download sul Pixel 10 Pro
         uses: actions/upload-artifact@v4

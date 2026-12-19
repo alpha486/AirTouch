@@ -26,7 +26,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.airtouch.pixel.data.SettingsRepository
 import com.airtouch.pixel.tracking.TrackingStateBus
-import com.airtouch.pixel.ui.AirTouchTheme
+import com.airtouch.pixel.ui.theme.AirTouchTheme
 import com.airtouch.pixel.ui.CalibrationScreen
 import com.airtouch.pixel.ui.DashboardScreen
 import com.airtouch.pixel.ui.PermissionStatus
