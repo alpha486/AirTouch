@@ -20,6 +20,8 @@ jobs:
 
       - name: Configura Android SDK (API 36)
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Scarica automaticamente i modelli MediaPipe (.task)
         run: |
