@@ -48,6 +48,8 @@ class HandsFreeAccessibilityService : AccessibilityService() {
     private var lastLoopTickMs = 0L
     private var dwellClickFiredForTarget = false
 
+    private var lastTrackedMode: TrackingMode? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         overlayManager = CursorOverlayManager(this)
@@ -56,12 +58,26 @@ class HandsFreeAccessibilityService : AccessibilityService() {
         TrackingStateBus.updateSnapshot { it.copy(isAccessibilityConnected = true) }
         TrackingStateBus.registerGestureHandlers(
             onPinchClick = {
-                intentPredictor.learnFromConfirmedTap(lastRawCursorX, lastRawCursorY, currentCursorX, currentCursorY)
-                performTap(currentCursorX, currentCursorY)
+                serviceScope.launch {
+                    intentPredictor.learnFromConfirmedTap(lastRawCursorX, lastRawCursorY, currentCursorX, currentCursorY)
+                    performTap(currentCursorX, currentCursorY)
+                }
             },
-            onLongPress = { performLongPress(currentCursorX, currentCursorY) },
-            onScroll = { direction -> performScrollGesture(direction) },
-            onGlobalAction = { action -> executeGlobalNav(action) }
+            onLongPress = {
+                serviceScope.launch {
+                    performLongPress(currentCursorX, currentCursorY)
+                }
+            },
+            onScroll = { direction ->
+                serviceScope.launch {
+                    performScrollGesture(direction)
+                }
+            },
+            onGlobalAction = { action ->
+                serviceScope.launch {
+                    executeGlobalNav(action)
+                }
+            }
         )
 
         refreshInteractiveNodes(force = true)
@@ -96,7 +112,14 @@ class HandsFreeAccessibilityService : AccessibilityService() {
                 val snap = TrackingStateBus.snapshot.value
                 val cfg = TrackingStateBus.settings.value
 
-                if (snap.isRunning) {
+                if (lastTrackedMode != null && lastTrackedMode != cfg.mode) {
+                    snapEngine.reset()
+                    intentPredictor.reset()
+                    resetDwell()
+                }
+                lastTrackedMode = cfg.mode
+
+                if (snap.isRunning && snap.hasActiveDetection) {
                     val metrics = resources.displayMetrics
                     val rawPxX = snap.normalizedX * metrics.widthPixels
                     val rawPxY = snap.normalizedY * metrics.heightPixels
@@ -120,8 +143,9 @@ class HandsFreeAccessibilityService : AccessibilityService() {
                         snappedId = snapResult.lockedTarget?.id
                     )
 
-                    // Dwell-click adattivo: in pausa mentre leggi o scorri veloce, più rapido quando ti fermi convinto
-                    val allowDwell = cfg.mode == TrackingMode.GAZE || cfg.mode == TrackingMode.HYBRID
+                    // Dwell-click attivo SOLO quando la sorgente in uso è lo sguardo (niente doppi click mentre usi il dito)
+                    val allowDwell = cfg.mode == TrackingMode.GAZE ||
+                        (cfg.mode == TrackingMode.HYBRID && snap.activeSource == TrackingMode.GAZE)
                     val dwellProgress = if (allowDwell && snapResult.lockedTarget != null) {
                         updateDwellProgress(
                             targetId = snapResult.lockedTarget.id,
@@ -142,6 +166,8 @@ class HandsFreeAccessibilityService : AccessibilityService() {
                         dwellProgress = dwellProgress,
                         isPinching = snap.isPinching
                     )
+                } else {
+                    resetDwell()
                 }
                 delay(16L) // ~60 Hz aggiornamento overlay fluido
             }
@@ -197,9 +223,12 @@ class HandsFreeAccessibilityService : AccessibilityService() {
 
         val rect = Rect()
         node.getBoundsInScreen(rect)
+        val metrics = resources.displayMetrics
         val hasValidSize = rect.width() >= 24 && rect.height() >= 24
+        val isGiantContainer = rect.width() > (metrics.widthPixels * 0.92f) &&
+            rect.height() > (metrics.heightPixels * 0.60f)
 
-        if (hasValidSize && (node.isClickable || node.isCheckable || node.isLongClickable)) {
+        if (hasValidSize && !isGiantContainer && (node.isClickable || node.isCheckable || node.isLongClickable)) {
             val viewId = node.viewIdResourceName ?: "node"
             val stableId = "${viewId}_${rect.left}_${rect.top}_${rect.right}_${rect.bottom}"
             out.add(

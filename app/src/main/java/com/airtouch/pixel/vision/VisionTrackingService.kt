@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
@@ -39,6 +41,7 @@ import java.util.concurrent.Executors
 /**
  * Foreground Service (foregroundServiceType="camera") che mantiene attiva
  * la fotocamera frontale del Pixel 10 Pro con bassa latenza e basso impatto termico.
+ * Raddrizza e specchia ogni frame secondo rotationDegrees prima di passarlo a MediaPipe.
  */
 class VisionTrackingService : LifecycleService() {
 
@@ -49,11 +52,16 @@ class VisionTrackingService : LifecycleService() {
 
     private val handProcessor = HandGestureProcessor()
     private val gazeProcessor = GazeProcessor()
-    private val cursorFilter = OneEuroFilter2D(minCutoff = 1.1f, beta = 0.025f)
+    private val cursorFilter = OneEuroFilter2D(minCutoff = 0.70f, beta = 0.015f)
 
     // Limita il lavoro della GPU in base al budget energetico (~30 FPS effettivi)
+    @Volatile
     private var lastAnalyzedTimestampMs = 0L
-    private val targetFrameIntervalMs = 30L
+    @Volatile
+    private var lastHandSeenTimestampMs = 0L
+    @Volatile
+    private var lastPublishedSource: TrackingMode? = null
+    private val targetFrameIntervalMs = 33L
 
     override fun onCreate() {
         super.onCreate()
@@ -61,9 +69,14 @@ class VisionTrackingService : LifecycleService() {
         createNotificationChannel()
         startForegroundCompat()
         initMediaPipeModels()
+        TrackingStateBus.registerRecenterHandler {
+            handProcessor.reset()
+            gazeProcessor.recenter()
+            cursorFilter.reset()
+        }
         bindFrontCamera()
         TrackingStateBus.updateSnapshot {
-            it.copy(isRunning = true, delegateUsed = activeDelegateName)
+            it.copy(isRunning = true, hasActiveDetection = false, delegateUsed = activeDelegateName)
         }
     }
 
@@ -119,6 +132,7 @@ class VisionTrackingService : LifecycleService() {
 
                 val nowMs = SystemClock.uptimeMillis()
                 val output = handProcessor.process(result, nowMs, settings.sensitivity) ?: return@setResultListener
+                lastHandSeenTimestampMs = nowMs
                 publishFilteredPointer(
                     rawX = output.pointer.x,
                     rawY = output.pointer.y,
@@ -153,31 +167,28 @@ class VisionTrackingService : LifecycleService() {
             .setBaseOptions(baseOptions)
             .setRunningMode(RunningMode.LIVE_STREAM)
             .setNumFaces(1)
-            .setMinFaceDetectionConfidence(0.55f)
-            .setMinFacePresenceConfidence(0.55f)
-            .setMinTrackingConfidence(0.55f)
+            .setMinFaceDetectionConfidence(0.60f)
+            .setMinFacePresenceConfidence(0.60f)
+            .setMinTrackingConfidence(0.60f)
             .setResultListener { result, _ ->
                 val settings = TrackingStateBus.settings.value
                 if (settings.mode == TrackingMode.HANDS) return@setResultListener
 
-                // In modalità HYBRID, se la mano sta controllando il cursore, lo sguardo si limita al click opzionale
                 val nowMs = SystemClock.uptimeMillis()
-                val current = TrackingStateBus.snapshot.value
-                val handIsFresh = settings.mode == TrackingMode.HYBRID &&
-                    current.activeSource == TrackingMode.HANDS &&
-                    (nowMs - current.timestampMs) < 350L
+                // In modalità HYBRID, se la mano è stata vista negli ultimi 1.4s, non teletrasportare mai allo sguardo
+                val handIsActive = settings.mode == TrackingMode.HYBRID &&
+                    (nowMs - lastHandSeenTimestampMs) < 1400L
+                if (handIsActive) return@setResultListener
 
                 val output = gazeProcessor.process(result, nowMs, settings.sensitivity) ?: return@setResultListener
-                if (!handIsFresh) {
-                    publishFilteredPointer(
-                        rawX = output.pointer.x,
-                        rawY = output.pointer.y,
-                        source = TrackingMode.GAZE,
-                        isPinching = false,
-                        isBlinking = output.isBlinking,
-                        timestampMs = nowMs
-                    )
-                }
+                publishFilteredPointer(
+                    rawX = output.pointer.x,
+                    rawY = output.pointer.y,
+                    source = TrackingMode.GAZE,
+                    isPinching = false,
+                    isBlinking = output.isBlinking,
+                    timestampMs = nowMs
+                )
                 if (output.triggerBlinkClick) {
                     TrackingStateBus.emitPinchClick()
                 }
@@ -201,6 +212,12 @@ class VisionTrackingService : LifecycleService() {
         isBlinking: Boolean,
         timestampMs: Long
     ) {
+        // Quando cambia sorgente (Mano <-> Sguardo), azzera il filtro per evitare salti interpolati
+        if (lastPublishedSource != null && lastPublishedSource != source) {
+            cursorFilter.reset()
+        }
+        lastPublishedSource = source
+
         val settings = TrackingStateBus.settings.value
         cursorFilter.updateParameters(settings.minCutoff, settings.beta)
 
@@ -218,6 +235,7 @@ class VisionTrackingService : LifecycleService() {
             it.copy(
                 isRunning = true,
                 activeSource = source,
+                hasActiveDetection = true,
                 rawNormalizedX = rawX,
                 rawNormalizedY = rawY,
                 normalizedX = smoothX.coerceIn(0f, 1f),
@@ -267,14 +285,29 @@ class VisionTrackingService : LifecycleService() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    private fun toUprightMirroredBitmap(imageProxy: ImageProxy): Bitmap {
+        val raw = imageProxy.toBitmap()
+        val rotation = imageProxy.imageInfo.rotationDegrees.toFloat()
+        val matrix = Matrix().apply {
+            // Raddrizza il sensore landscape (es. 270° su Pixel 10 Pro in verticale)
+            if (rotation != 0f) {
+                postRotate(rotation)
+            }
+            // Specchia orizzontalmente come uno specchio selfie: destra fisica = destra schermo
+            postScale(-1f, 1f)
+        }
+        return Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+    }
+
     private fun processFrame(imageProxy: ImageProxy) {
         try {
             val nowMs = SystemClock.uptimeMillis()
-            if (nowMs - lastAnalyzedTimestampMs < targetFrameIntervalMs) return
+            // MediaPipe LIVE_STREAM richiede timestamp strettamente crescenti
+            if (nowMs <= lastAnalyzedTimestampMs || (nowMs - lastAnalyzedTimestampMs) < targetFrameIntervalMs) return
             lastAnalyzedTimestampMs = nowMs
 
-            val bitmap = imageProxy.toBitmap()
-            val mpImage = BitmapImageBuilder(bitmap).build()
+            val uprightBitmap = toUprightMirroredBitmap(imageProxy)
+            val mpImage = BitmapImageBuilder(uprightBitmap).build()
 
             val mode = TrackingStateBus.settings.value.mode
             if (mode == TrackingMode.HANDS || mode == TrackingMode.HYBRID) {
@@ -329,7 +362,8 @@ class VisionTrackingService : LifecycleService() {
 
     override fun onDestroy() {
         super.onDestroy()
-        TrackingStateBus.updateSnapshot { it.copy(isRunning = false) }
+        TrackingStateBus.clearRecenterHandler()
+        TrackingStateBus.updateSnapshot { it.copy(isRunning = false, hasActiveDetection = false) }
         handLandmarker?.close()
         faceLandmarker?.close()
         cameraExecutor.shutdownNow()

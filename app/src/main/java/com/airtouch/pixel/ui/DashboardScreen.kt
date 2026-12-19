@@ -57,6 +57,8 @@ fun DashboardScreen(
     onOpenOverlaySettings: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenCalibration: () -> Unit,
+    onRecenter: () -> Unit,
+    onResetCalibration: () -> Unit,
     onTriggerGlobalAction: (GlobalNavAction) -> Unit
 ) {
     Column(
@@ -98,7 +100,11 @@ fun DashboardScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Accelerazione: ${snapshot.delegateUsed}",
+                            text = when {
+                                !snapshot.isRunning -> "Accelerazione: ${snapshot.delegateUsed}"
+                                snapshot.hasActiveDetection -> "In uso: ${snapshot.activeSource.label} · ${String.format(Locale.US, "%.2f, %.2f", snapshot.normalizedX, snapshot.normalizedY)}"
+                                else -> "In attesa di mano o viso davanti alla camera..."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -213,6 +219,20 @@ fun DashboardScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Avvia calibrazione 5 punti")
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onRecenter,
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Ricentra") }
+                    OutlinedButton(
+                        onClick = onResetCalibration,
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Azzera taratura") }
                 }
             }
         }

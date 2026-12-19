@@ -32,12 +32,12 @@ data class CalibrationProfile(
 )
 
 data class AirTouchSettings(
-    val mode: TrackingMode = TrackingMode.HYBRID,
-    val sensitivity: Float = 1.25f,
-    val magnetRadiusDp: Float = 46f,
-    val dwellTimeMs: Long = 950L,
-    val minCutoff: Float = 1.1f,
-    val beta: Float = 0.025f,
+    val mode: TrackingMode = TrackingMode.HANDS,
+    val sensitivity: Float = 1.0f,
+    val magnetRadiusDp: Float = 48f,
+    val dwellTimeMs: Long = 1000L,
+    val minCutoff: Float = 0.70f,
+    val beta: Float = 0.015f,
     val calibration: CalibrationProfile = CalibrationProfile()
 )
 
@@ -45,6 +45,7 @@ data class TrackingSnapshot(
     val isRunning: Boolean = false,
     val isAccessibilityConnected: Boolean = false,
     val activeSource: TrackingMode = TrackingMode.HANDS,
+    val hasActiveDetection: Boolean = false,
     val normalizedX: Float = 0.5f,
     val normalizedY: Float = 0.5f,
     val rawNormalizedX: Float = 0.5f,
@@ -71,6 +72,7 @@ object TrackingStateBus {
     private var onLongPress: (() -> Unit)? = null
     private var onScroll: ((ScrollDirection) -> Unit)? = null
     private var onGlobalAction: ((GlobalNavAction) -> Unit)? = null
+    private var onRecenter: (() -> Unit)? = null
 
     fun registerGestureHandlers(
         onPinchClick: () -> Unit,
@@ -82,6 +84,14 @@ object TrackingStateBus {
         this.onLongPress = onLongPress
         this.onScroll = onScroll
         this.onGlobalAction = onGlobalAction
+    }
+
+    fun registerRecenterHandler(handler: () -> Unit) {
+        this.onRecenter = handler
+    }
+
+    fun clearRecenterHandler() {
+        this.onRecenter = null
     }
 
     fun clearGestureHandlers() {
@@ -113,5 +123,9 @@ object TrackingStateBus {
 
     fun emitGlobalAction(action: GlobalNavAction) {
         onGlobalAction?.invoke(action)
+    }
+
+    fun emitRecenter() {
+        onRecenter?.invoke()
     }
 }

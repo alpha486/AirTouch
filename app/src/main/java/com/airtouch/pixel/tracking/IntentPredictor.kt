@@ -50,11 +50,13 @@ class IntentPredictor(
      * e il centro del pulsante effettivamente premuto.
      */
     fun learnFromConfirmedTap(rawX: Float, rawY: Float, targetCenterX: Float, targetCenterY: Float) {
-        val lr = 0.08f
-        val dx = (targetCenterX - rawX).coerceIn(-48f, 48f)
-        val dy = (targetCenterY - rawY).coerceIn(-48f, 48f)
-        autoBiasPxX = (autoBiasPxX + dx * lr).coerceIn(-56f, 56f)
-        autoBiasPxY = (autoBiasPxY + dy * lr).coerceIn(-56f, 56f)
+        val dist = hypot(targetCenterX - rawX, targetCenterY - rawY)
+        if (dist > 42f) return
+        val lr = 0.05f
+        val dx = (targetCenterX - rawX).coerceIn(-24f, 24f)
+        val dy = (targetCenterY - rawY).coerceIn(-24f, 24f)
+        autoBiasPxX = (autoBiasPxX + dx * lr).coerceIn(-20f, 20f)
+        autoBiasPxY = (autoBiasPxY + dy * lr).coerceIn(-20f, 20f)
     }
 
     fun applyAutoBias(x: Float, y: Float): Pair<Float, Float> = (x + autoBiasPxX) to (y + autoBiasPxY)

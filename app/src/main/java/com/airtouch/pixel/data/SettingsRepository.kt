@@ -87,12 +87,12 @@ class SettingsRepository(private val context: Context) {
 
     companion object {
         // Default sincronizzati con il simulatore web
-        val DEFAULT_MODE: TrackingMode = TrackingMode.HYBRID
-        const val DEFAULT_SENSITIVITY: Float = 1.25f
-        const val DEFAULT_MAGNET_RADIUS_DP: Float = 46f
-        const val DEFAULT_DWELL_TIME_MS: Long = 950L
-        const val DEFAULT_MIN_CUTOFF: Float = 1.10f
-        const val DEFAULT_BETA: Float = 0.025f
+        val DEFAULT_MODE: TrackingMode = TrackingMode.HANDS
+        const val DEFAULT_SENSITIVITY: Float = 1.00f
+        const val DEFAULT_MAGNET_RADIUS_DP: Float = 48f
+        const val DEFAULT_DWELL_TIME_MS: Long = 1000L
+        const val DEFAULT_MIN_CUTOFF: Float = 0.70f
+        const val DEFAULT_BETA: Float = 0.015f
         const val DEFAULT_CAL_SCALE_X: Float = 1.000f
         const val DEFAULT_CAL_SCALE_Y: Float = 1.000f
         const val DEFAULT_CAL_OFFSET_X: Float = 0.000f

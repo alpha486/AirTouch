@@ -15,6 +15,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -23,8 +24,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.airtouch.pixel.data.SettingsRepository
+import com.airtouch.pixel.tracking.CalibrationProfile
 import com.airtouch.pixel.tracking.TrackingStateBus
 import com.airtouch.pixel.ui.theme.AirTouchTheme
 import com.airtouch.pixel.ui.CalibrationScreen
@@ -93,10 +98,28 @@ private fun AirTouchAppRoot(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted -> notificationsGranted = granted }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var overlayGranted by remember { mutableStateOf(Settings.canDrawOverlays(activity)) }
+
+    DisposableEffect(lifecycleOwner, activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                cameraGranted = ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) ==
+                    PackageManager.PERMISSION_GRANTED
+                notificationsGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) ==
+                    PackageManager.PERMISSION_GRANTED
+                overlayGranted = Settings.canDrawOverlays(activity)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val permissions = PermissionStatus(
         cameraGranted = cameraGranted,
         notificationGranted = notificationsGranted,
-        overlayGranted = Settings.canDrawOverlays(activity),
+        overlayGranted = overlayGranted,
         accessibilityGranted = snapshot.isAccessibilityConnected
     )
 
@@ -147,6 +170,13 @@ private fun AirTouchAppRoot(
                 activity.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             },
             onOpenCalibration = { showCalibration = true },
+            onRecenter = { TrackingStateBus.emitRecenter() },
+            onResetCalibration = {
+                val neutral = CalibrationProfile()
+                TrackingStateBus.updateSettings(savedSettings.copy(calibration = neutral))
+                TrackingStateBus.emitRecenter()
+                scope.launch { repository.saveCalibration(neutral) }
+            },
             onTriggerGlobalAction = { action ->
                 TrackingStateBus.emitGlobalAction(action)
             }
