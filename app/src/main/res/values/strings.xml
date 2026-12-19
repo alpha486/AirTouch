@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">AirTouch Pixel</string>
+    <string name="accessibility_service_label">AirTouch Cursore Magnetico</string>
+    <string name="accessibility_service_description">
+        Consente il controllo completo senza tocco tramite movimenti delle dita e dello sguardo,
+        agganciando il cursore agli elementi cliccabili e simulando tap, scroll e azioni di sistema.
+        Tutta l'elaborazione avviene localmente sul dispositivo.
+    </string>
+    <string name="notification_channel_name">Tracking Hands-Free</string>
+    <string name="notification_channel_desc">Mantiene attiva la fotocamera frontale per il cursore AirTouch.</string>
+    <string name="notification_tracking_title">AirTouch attivo</string>
+    <string name="notification_tracking_text">Controllo locale dita e sguardo in esecuzione.</string>
+    <string name="notification_action_stop">Ferma</string>
+</resources>

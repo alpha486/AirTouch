@@ -1,0 +1,5 @@
+Scarica e posiziona in questa cartella i due file ufficiali MediaPipe Tasks Vision:
+1. hand_landmarker.task
+2. face_landmarker.task
+
+Consulta il file README.md nella root del progetto per i comandi curl completi.

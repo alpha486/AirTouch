@@ -1,0 +1,356 @@
+package com.airtouch.pixel.vision
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import android.util.Size
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleService
+import com.airtouch.pixel.MainActivity
+import com.airtouch.pixel.R
+import com.airtouch.pixel.tracking.CalibrationSolver
+import com.airtouch.pixel.tracking.OneEuroFilter2D
+import com.airtouch.pixel.tracking.TrackingMode
+import com.airtouch.pixel.tracking.TrackingStateBus
+import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.core.Delegate
+import com.google.mediapipe.tasks.vision.core.RunningMode
+import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
+import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+/**
+ * Foreground Service (foregroundServiceType="camera") che mantiene attiva
+ * la fotocamera frontale del Pixel 10 Pro con bassa latenza e basso impatto termico.
+ */
+class VisionTrackingService : LifecycleService() {
+
+    private lateinit var cameraExecutor: ExecutorService
+    private var handLandmarker: HandLandmarker? = null
+    private var faceLandmarker: FaceLandmarker? = null
+    private var activeDelegateName: String = "GPU"
+
+    private val handProcessor = HandGestureProcessor()
+    private val gazeProcessor = GazeProcessor()
+    private val cursorFilter = OneEuroFilter2D(minCutoff = 1.1f, beta = 0.025f)
+
+    // Limita il lavoro della GPU in base al budget energetico (~30 FPS effettivi)
+    private var lastAnalyzedTimestampMs = 0L
+    private val targetFrameIntervalMs = 30L
+
+    override fun onCreate() {
+        super.onCreate()
+        cameraExecutor = Executors.newSingleThreadExecutor()
+        createNotificationChannel()
+        startForegroundCompat()
+        initMediaPipeModels()
+        bindFrontCamera()
+        TrackingStateBus.updateSnapshot {
+            it.copy(isRunning = true, delegateUsed = activeDelegateName)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        return START_STICKY
+    }
+
+    private fun startForegroundCompat() {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun initMediaPipeModels() {
+        // Prova GPU delegate (ottimizzato su Tensor G5 del Pixel 10 Pro);
+        // fallback automatico su CPU se un driver o emulatore non supporta OpenCL/GPU.
+        handLandmarker = createHandLandmarker(Delegate.GPU) ?: run {
+            activeDelegateName = "CPU"
+            createHandLandmarker(Delegate.CPU)
+        }
+        faceLandmarker = createFaceLandmarker(Delegate.GPU) ?: createFaceLandmarker(Delegate.CPU)
+    }
+
+    private fun createHandLandmarker(delegate: Delegate): HandLandmarker? = runCatching {
+        val baseOptions = BaseOptions.builder()
+            .setModelAssetPath(HAND_MODEL_PATH)
+            .setDelegate(delegate)
+            .build()
+
+        val options = HandLandmarker.HandLandmarkerOptions.builder()
+            .setBaseOptions(baseOptions)
+            .setRunningMode(RunningMode.LIVE_STREAM)
+            .setNumHands(1)
+            .setMinHandDetectionConfidence(0.55f)
+            .setMinHandPresenceConfidence(0.55f)
+            .setMinTrackingConfidence(0.50f)
+            .setResultListener { result, _ ->
+                val settings = TrackingStateBus.settings.value
+                if (settings.mode == TrackingMode.GAZE) return@setResultListener
+
+                val nowMs = SystemClock.uptimeMillis()
+                val output = handProcessor.process(result, nowMs, settings.sensitivity) ?: return@setResultListener
+                publishFilteredPointer(
+                    rawX = output.pointer.x,
+                    rawY = output.pointer.y,
+                    source = TrackingMode.HANDS,
+                    isPinching = output.isPinching,
+                    isBlinking = false,
+                    timestampMs = nowMs
+                )
+
+                if (output.triggerTap) TrackingStateBus.emitPinchClick()
+                if (output.triggerLongPress) TrackingStateBus.emitLongPress()
+                output.scrollDirection?.let { TrackingStateBus.emitScroll(it) }
+            }
+            .setErrorListener { err ->
+                Log.w(TAG, "Errore HandLandmarker: ${err.message}")
+            }
+            .build()
+
+        HandLandmarker.createFromOptions(this, options)
+    }.getOrElse {
+        Log.w(TAG, "Impossibile inizializzare HandLandmarker con delegate $delegate", it)
+        null
+    }
+
+    private fun createFaceLandmarker(delegate: Delegate): FaceLandmarker? = runCatching {
+        val baseOptions = BaseOptions.builder()
+            .setModelAssetPath(FACE_MODEL_PATH)
+            .setDelegate(delegate)
+            .build()
+
+        val options = FaceLandmarker.FaceLandmarkerOptions.builder()
+            .setBaseOptions(baseOptions)
+            .setRunningMode(RunningMode.LIVE_STREAM)
+            .setNumFaces(1)
+            .setMinFaceDetectionConfidence(0.55f)
+            .setMinFacePresenceConfidence(0.55f)
+            .setMinTrackingConfidence(0.55f)
+            .setResultListener { result, _ ->
+                val settings = TrackingStateBus.settings.value
+                if (settings.mode == TrackingMode.HANDS) return@setResultListener
+
+                // In modalità HYBRID, se la mano sta controllando il cursore, lo sguardo si limita al click opzionale
+                val nowMs = SystemClock.uptimeMillis()
+                val current = TrackingStateBus.snapshot.value
+                val handIsFresh = settings.mode == TrackingMode.HYBRID &&
+                    current.activeSource == TrackingMode.HANDS &&
+                    (nowMs - current.timestampMs) < 350L
+
+                val output = gazeProcessor.process(result, nowMs, settings.sensitivity) ?: return@setResultListener
+                if (!handIsFresh) {
+                    publishFilteredPointer(
+                        rawX = output.pointer.x,
+                        rawY = output.pointer.y,
+                        source = TrackingMode.GAZE,
+                        isPinching = false,
+                        isBlinking = output.isBlinking,
+                        timestampMs = nowMs
+                    )
+                }
+                if (output.triggerBlinkClick) {
+                    TrackingStateBus.emitPinchClick()
+                }
+            }
+            .setErrorListener { err ->
+                Log.w(TAG, "Errore FaceLandmarker: ${err.message}")
+            }
+            .build()
+
+        FaceLandmarker.createFromOptions(this, options)
+    }.getOrElse {
+        Log.w(TAG, "Impossibile inizializzare FaceLandmarker con delegate $delegate", it)
+        null
+    }
+
+    private fun publishFilteredPointer(
+        rawX: Float,
+        rawY: Float,
+        source: TrackingMode,
+        isPinching: Boolean,
+        isBlinking: Boolean,
+        timestampMs: Long
+    ) {
+        val settings = TrackingStateBus.settings.value
+        cursorFilter.updateParameters(settings.minCutoff, settings.beta)
+
+        val calibrated = CalibrationSolver.apply(
+            com.airtouch.pixel.tracking.NormalizedPoint(rawX, rawY),
+            settings.calibration
+        )
+        val (smoothX, smoothY) = cursorFilter.filter(
+            calibrated.x,
+            calibrated.y,
+            timestampMs / 1000.0
+        )
+
+        TrackingStateBus.updateSnapshot {
+            it.copy(
+                isRunning = true,
+                activeSource = source,
+                rawNormalizedX = rawX,
+                rawNormalizedY = rawY,
+                normalizedX = smoothX.coerceIn(0f, 1f),
+                normalizedY = smoothY.coerceIn(0f, 1f),
+                isPinching = isPinching,
+                isBlinking = isBlinking,
+                confidence = 1f,
+                delegateUsed = activeDelegateName,
+                timestampMs = timestampMs
+            )
+        }
+    }
+
+    private fun bindFrontCamera() {
+        val providerFuture = ProcessCameraProvider.getInstance(this)
+        providerFuture.addListener({
+            val cameraProvider = providerFuture.get()
+            val resolutionSelector = ResolutionSelector.Builder()
+                .setResolutionStrategy(
+                    ResolutionStrategy(
+                        Size(640, 480),
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                    )
+                )
+                .build()
+
+            val analysis = ImageAnalysis.Builder()
+                .setResolutionSelector(resolutionSelector)
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                .build()
+
+            analysis.setAnalyzer(cameraExecutor) { imageProxy ->
+                processFrame(imageProxy)
+            }
+
+            runCatching {
+                cameraProvider.unbindAll()
+                cameraProvider.bindToLifecycle(
+                    this,
+                    CameraSelector.DEFAULT_FRONT_CAMERA,
+                    analysis
+                )
+            }.onFailure {
+                Log.e(TAG, "Errore binding fotocamera frontale", it)
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun processFrame(imageProxy: ImageProxy) {
+        try {
+            val nowMs = SystemClock.uptimeMillis()
+            if (nowMs - lastAnalyzedTimestampMs < targetFrameIntervalMs) return
+            lastAnalyzedTimestampMs = nowMs
+
+            val bitmap = imageProxy.toBitmap()
+            val mpImage = BitmapImageBuilder(bitmap).build()
+
+            val mode = TrackingStateBus.settings.value.mode
+            if (mode == TrackingMode.HANDS || mode == TrackingMode.HYBRID) {
+                handLandmarker?.detectAsync(mpImage, nowMs)
+            }
+            if (mode == TrackingMode.GAZE || mode == TrackingMode.HYBRID) {
+                faceLandmarker?.detectAsync(mpImage, nowMs)
+            }
+            bitmap.recycle()
+        } catch (t: Throwable) {
+            Log.w(TAG, "Frame scartato durante inferenza locale", t)
+        } finally {
+            imageProxy.close()
+        }
+    }
+
+    private fun createNotificationChannel() {
+        val manager = getSystemService(NotificationManager::class.java)
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.notification_channel_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.notification_channel_desc)
+            setShowBadge(false)
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun buildNotification(): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, VisionTrackingService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setContentTitle(getString(R.string.notification_tracking_title))
+            .setContentText(getString(R.string.notification_tracking_text))
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .addAction(0, getString(R.string.notification_action_stop), stopIntent)
+            .build()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        TrackingStateBus.updateSnapshot { it.copy(isRunning = false) }
+        handLandmarker?.close()
+        faceLandmarker?.close()
+        cameraExecutor.shutdownNow()
+    }
+
+    companion object {
+        private const val TAG = "VisionTrackingService"
+        private const val CHANNEL_ID = "airtouch_vision_channel"
+        private const val NOTIFICATION_ID = 4102
+        private const val ACTION_STOP = "com.airtouch.pixel.action.STOP_TRACKING"
+        private const val HAND_MODEL_PATH = "hand_landmarker.task"
+        private const val FACE_MODEL_PATH = "face_landmarker.task"
+
+        fun start(context: Context) {
+            val intent = Intent(context, VisionTrackingService::class.java)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, VisionTrackingService::class.java))
+        }
+    }
+}
