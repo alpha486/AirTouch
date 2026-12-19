@@ -12,31 +12,38 @@ data class SnapTarget(
 )
 
 data class MagneticSnapResult(
-    val cursorX: Float,
-    val cursorY: Float,
+    val visualX: Float,
+    val visualY: Float,
+    val actionX: Float,
+    val actionY: Float,
     val lockedTarget: SnapTarget?,
     val isSnapped: Boolean
 )
 
 /**
- * Aggancia il cursore al centro dell'elemento cliccabile più vicino
- * quando entra nel raggio magnetico configurato dall'utente.
- * Usa un fattore di isteresi (1.28x) per impedire oscillazioni sui bordi.
+ * Magnetismo morbido ispirato a puntatori spaziali di nuova generazione (stile iPadOS / VisionOS):
+ * - Quando ti muovi veloce (> 360 px/s), disattiva l'attrazione: il cursore scorre libero
+ *   come seta sopra liste e icone senza mai incastrarsi o fare scatti!
+ * - Quando rallenti per mirare, attira dolcemente il cursore (~58%) verso il pulsante
+ *   evidenziandone il bordo, mentre il click effettivo (actionX/actionY) colpisce sempre
+ *   il centro esatto del pulsante agganciato (100% precisione, zero teletrasporti bruschi).
  */
 class MagneticSnapEngine(
-    private val hysteresisMultiplier: Float = 1.28f
+    private val hysteresisMultiplier: Float = 1.22f
 ) {
     private var lastLockedId: String? = null
 
     fun resolve(
         rawX: Float,
         rawY: Float,
+        speedPxPerSec: Float,
         targets: List<SnapTarget>,
         magnetRadiusPx: Float
     ): MagneticSnapResult {
-        if (targets.isEmpty() || magnetRadiusPx <= 0f) {
+        // Niente calamita durante gli spostamenti rapidi attraverso lo schermo
+        if (targets.isEmpty() || magnetRadiusPx <= 0f || speedPxPerSec > 360f) {
             lastLockedId = null
-            return MagneticSnapResult(rawX, rawY, null, false)
+            return MagneticSnapResult(rawX, rawY, rawX, rawY, null, false)
         }
 
         var bestTarget: SnapTarget? = null
@@ -56,12 +63,13 @@ class MagneticSnapEngine(
                 val centerY = target.bounds.exactCenterY()
                 val distToCenter = hypot(rawX - centerX, rawY - centerY)
 
-                // Privilegia pulsanti compatti contenuti in contenitori cliccabili più grandi
+                // Privilegia nettamente i pulsanti piccoli/specifici rispetto a righe o card grandi
                 val area = (target.bounds.width() * target.bounds.height()).coerceAtLeast(1)
-                val areaTieBreaker = min(area.toFloat(), 250000f) * 0.00005f
-                val hysteresisBonus = if (isCurrentlyLocked) -magnetRadiusPx * 0.20f else 0f
+                val areaPenalty = min(area.toFloat(), 300000f) * 0.00018f
+                val insideBonus = if (distToEdge == 0f) -magnetRadiusPx * 0.35f else 0f
+                val hysteresisBonus = if (isCurrentlyLocked) -magnetRadiusPx * 0.16f else 0f
 
-                val score = distToEdge * 1.4f + distToCenter * 0.35f + areaTieBreaker + hysteresisBonus
+                val score = distToEdge * 1.6f + distToCenter * 0.30f + areaPenalty + insideBonus + hysteresisBonus
                 if (score < bestScore) {
                     bestScore = score
                     bestTarget = target
@@ -71,13 +79,24 @@ class MagneticSnapEngine(
 
         if (bestTarget == null) {
             lastLockedId = null
-            return MagneticSnapResult(rawX, rawY, null, false)
+            return MagneticSnapResult(rawX, rawY, rawX, rawY, null, false)
         }
 
         lastLockedId = bestTarget.id
+        val centerX = bestTarget.bounds.exactCenterX()
+        val centerY = bestTarget.bounds.exactCenterY()
+
+        // Attrazione elastica progressiva: più rallenti sul bersaglio, più ti accompagna al centro
+        val calmFactor = (1f - (speedPxPerSec / 360f)).coerceIn(0.18f, 1f)
+        val pullStrength = 0.58f * calmFactor
+        val softVisualX = rawX + (centerX - rawX) * pullStrength
+        val softVisualY = rawY + (centerY - rawY) * pullStrength
+
         return MagneticSnapResult(
-            cursorX = bestTarget.bounds.exactCenterX(),
-            cursorY = bestTarget.bounds.exactCenterY(),
+            visualX = softVisualX,
+            visualY = softVisualY,
+            actionX = centerX,
+            actionY = centerY,
             lockedTarget = bestTarget,
             isSnapped = true
         )

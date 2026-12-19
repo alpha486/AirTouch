@@ -89,12 +89,12 @@ class GazeProcessor {
         val rawSignalX = headYaw * 2.4f + irisX * 0.75f
         val rawSignalY = headPitch * 2.2f + irisY * 0.35f
 
-        // Auto-centratura neutra sui primi 15 frame stabili
+        // Auto-centratura neutra rapida sui primi 12 frame (~0.38s)
         if (neutralOffsetX == null || neutralOffsetY == null) {
             accumX += rawSignalX
             accumY += rawSignalY
             calibrationSamples++
-            if (calibrationSamples >= 15) {
+            if (calibrationSamples >= 12) {
                 neutralOffsetX = accumX / calibrationSamples
                 neutralOffsetY = accumY / calibrationSamples
             }
@@ -105,22 +105,18 @@ class GazeProcessor {
             )
         }
 
-        val gain = sensitivity.coerceIn(0.6f, 2.0f)
-        val targetX = (0.5f + (rawSignalX - neutralOffsetX!!) * 1.45f * gain).coerceIn(0f, 1f)
-        val targetY = (0.5f + (rawSignalY - neutralOffsetY!!) * 1.60f * gain).coerceIn(0f, 1f)
+        val gain = sensitivity.coerceIn(0.6f, 2.2f)
+        val targetX = (0.5f + (rawSignalX - neutralOffsetX!!) * 1.55f * gain).coerceIn(0f, 1f)
+        val targetY = (0.5f + (rawSignalY - neutralOffsetY!!) * 1.75f * gain).coerceIn(0f, 1f)
 
-        // Smoothing interno + deadzone contro micro-vibrazioni
+        // Micro-deadzone diretta (lo smoothing adattivo senza ritardo avviene nel OneEuroFilter2D)
         if (!hasSmooth) {
             smoothX = targetX
             smoothY = targetY
             hasSmooth = true
-        } else {
-            val delta = hypot(targetX - smoothX, targetY - smoothY)
-            if (delta > 0.008f) {
-                val alpha = 0.24f
-                smoothX += (targetX - smoothX) * alpha
-                smoothY += (targetY - smoothY) * alpha
-            }
+        } else if (hypot(targetX - smoothX, targetY - smoothY) > 0.0025f) {
+            smoothX = targetX
+            smoothY = targetY
         }
 
         // Battito prolungato volontario (420..1100 ms) per evitare click sui blink naturali

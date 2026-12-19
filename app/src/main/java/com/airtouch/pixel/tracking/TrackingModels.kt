@@ -33,11 +33,11 @@ data class CalibrationProfile(
 
 data class AirTouchSettings(
     val mode: TrackingMode = TrackingMode.HANDS,
-    val sensitivity: Float = 1.0f,
-    val magnetRadiusDp: Float = 48f,
-    val dwellTimeMs: Long = 1000L,
-    val minCutoff: Float = 0.70f,
-    val beta: Float = 0.015f,
+    val sensitivity: Float = 1.15f,
+    val magnetRadiusDp: Float = 32f,
+    val dwellTimeMs: Long = 900L,
+    val minCutoff: Float = 1.15f,
+    val beta: Float = 0.032f,
     val calibration: CalibrationProfile = CalibrationProfile()
 )
 

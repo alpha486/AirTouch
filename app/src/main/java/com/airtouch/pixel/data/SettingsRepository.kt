@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 private val Context.airTouchDataStore: DataStore<Preferences> by preferencesDataStore(
-    name = "airtouch_settings"
+    name = "airtouch_settings_v3"
 )
 
 /**
@@ -88,11 +88,11 @@ class SettingsRepository(private val context: Context) {
     companion object {
         // Default sincronizzati con il simulatore web
         val DEFAULT_MODE: TrackingMode = TrackingMode.HANDS
-        const val DEFAULT_SENSITIVITY: Float = 1.00f
-        const val DEFAULT_MAGNET_RADIUS_DP: Float = 48f
-        const val DEFAULT_DWELL_TIME_MS: Long = 1000L
-        const val DEFAULT_MIN_CUTOFF: Float = 0.70f
-        const val DEFAULT_BETA: Float = 0.015f
+        const val DEFAULT_SENSITIVITY: Float = 1.15f
+        const val DEFAULT_MAGNET_RADIUS_DP: Float = 32f
+        const val DEFAULT_DWELL_TIME_MS: Long = 900L
+        const val DEFAULT_MIN_CUTOFF: Float = 1.15f
+        const val DEFAULT_BETA: Float = 0.032f
         const val DEFAULT_CAL_SCALE_X: Float = 1.000f
         const val DEFAULT_CAL_SCALE_Y: Float = 1.000f
         const val DEFAULT_CAL_OFFSET_X: Float = 0.000f

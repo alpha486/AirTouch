@@ -52,16 +52,18 @@ class VisionTrackingService : LifecycleService() {
 
     private val handProcessor = HandGestureProcessor()
     private val gazeProcessor = GazeProcessor()
-    private val cursorFilter = OneEuroFilter2D(minCutoff = 0.70f, beta = 0.015f)
+    private val cursorFilter = OneEuroFilter2D(minCutoff = 1.15f, beta = 0.032f)
 
-    // Limita il lavoro della GPU in base al budget energetico (~30 FPS effettivi)
     @Volatile
     private var lastAnalyzedTimestampMs = 0L
     @Volatile
     private var lastHandSeenTimestampMs = 0L
     @Volatile
+    private var lastValidDetectionMs = 0L
+    @Volatile
     private var lastPublishedSource: TrackingMode? = null
-    private val targetFrameIntervalMs = 33L
+    // 12ms evita di scartare i frame a 30fps che arrivano a 31-32ms (niente più dimezzamento a 15fps!)
+    private val minFrameIntervalMs = 12L
 
     override fun onCreate() {
         super.onCreate()
@@ -131,8 +133,15 @@ class VisionTrackingService : LifecycleService() {
                 if (settings.mode == TrackingMode.GAZE) return@setResultListener
 
                 val nowMs = SystemClock.uptimeMillis()
-                val output = handProcessor.process(result, nowMs, settings.sensitivity) ?: return@setResultListener
+                val output = handProcessor.process(result, nowMs, settings.sensitivity)
+                if (output == null) {
+                    if (settings.mode == TrackingMode.HANDS && (nowMs - lastValidDetectionMs) > 550L) {
+                        TrackingStateBus.updateSnapshot { it.copy(hasActiveDetection = false, isPinching = false) }
+                    }
+                    return@setResultListener
+                }
                 lastHandSeenTimestampMs = nowMs
+                lastValidDetectionMs = nowMs
                 publishFilteredPointer(
                     rawX = output.pointer.x,
                     rawY = output.pointer.y,
@@ -180,7 +189,14 @@ class VisionTrackingService : LifecycleService() {
                     (nowMs - lastHandSeenTimestampMs) < 1400L
                 if (handIsActive) return@setResultListener
 
-                val output = gazeProcessor.process(result, nowMs, settings.sensitivity) ?: return@setResultListener
+                val output = gazeProcessor.process(result, nowMs, settings.sensitivity)
+                if (output == null) {
+                    if ((nowMs - lastValidDetectionMs) > 550L) {
+                        TrackingStateBus.updateSnapshot { it.copy(hasActiveDetection = false, isBlinking = false) }
+                    }
+                    return@setResultListener
+                }
+                lastValidDetectionMs = nowMs
                 publishFilteredPointer(
                     rawX = output.pointer.x,
                     rawY = output.pointer.y,
@@ -225,9 +241,11 @@ class VisionTrackingService : LifecycleService() {
             com.airtouch.pixel.tracking.NormalizedPoint(rawX, rawY),
             settings.calibration
         )
-        val (smoothX, smoothY) = cursorFilter.filter(
-            calibrated.x,
-            calibrated.y,
+        // Filtra nello spazio virtuale [0..1000] così il guadagno dinamico beta risponde
+        // alla velocità reale (fermo = 1.15 Hz super stabile; movimento = 35+ Hz zero ritardo!)
+        val (smooth1000X, smooth1000Y) = cursorFilter.filter(
+            calibrated.x * 1000f,
+            calibrated.y * 1000f,
             timestampMs / 1000.0
         )
 
@@ -238,8 +256,8 @@ class VisionTrackingService : LifecycleService() {
                 hasActiveDetection = true,
                 rawNormalizedX = rawX,
                 rawNormalizedY = rawY,
-                normalizedX = smoothX.coerceIn(0f, 1f),
-                normalizedY = smoothY.coerceIn(0f, 1f),
+                normalizedX = (smooth1000X / 1000f).coerceIn(0f, 1f),
+                normalizedY = (smooth1000Y / 1000f).coerceIn(0f, 1f),
                 isPinching = isPinching,
                 isBlinking = isBlinking,
                 confidence = 1f,
@@ -256,7 +274,7 @@ class VisionTrackingService : LifecycleService() {
             val resolutionSelector = ResolutionSelector.Builder()
                 .setResolutionStrategy(
                     ResolutionStrategy(
-                        Size(640, 480),
+                        Size(480, 360),
                         ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                     )
                 )
@@ -301,20 +319,21 @@ class VisionTrackingService : LifecycleService() {
 
     private fun processFrame(imageProxy: ImageProxy) {
         try {
-            val nowMs = SystemClock.uptimeMillis()
-            // MediaPipe LIVE_STREAM richiede timestamp strettamente crescenti
-            if (nowMs <= lastAnalyzedTimestampMs || (nowMs - lastAnalyzedTimestampMs) < targetFrameIntervalMs) return
-            lastAnalyzedTimestampMs = nowMs
+            val rawNowMs = SystemClock.uptimeMillis()
+            if ((rawNowMs - lastAnalyzedTimestampMs) < minFrameIntervalMs) return
+            // Garantisce timestamp strettamente crescente richiesto da MediaPipe LIVE_STREAM
+            val frameTimestampMs = maxOf(rawNowMs, lastAnalyzedTimestampMs + 1L)
+            lastAnalyzedTimestampMs = frameTimestampMs
 
             val uprightBitmap = toUprightMirroredBitmap(imageProxy)
             val mpImage = BitmapImageBuilder(uprightBitmap).build()
 
             val mode = TrackingStateBus.settings.value.mode
             if (mode == TrackingMode.HANDS || mode == TrackingMode.HYBRID) {
-                handLandmarker?.detectAsync(mpImage, nowMs)
+                handLandmarker?.detectAsync(mpImage, frameTimestampMs)
             }
             if (mode == TrackingMode.GAZE || mode == TrackingMode.HYBRID) {
-                faceLandmarker?.detectAsync(mpImage, nowMs)
+                faceLandmarker?.detectAsync(mpImage, frameTimestampMs)
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Frame scartato durante inferenza locale", t)

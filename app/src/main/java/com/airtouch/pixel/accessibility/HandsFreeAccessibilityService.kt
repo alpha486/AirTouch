@@ -6,6 +6,7 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
+import android.view.Choreographer
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.airtouch.pixel.tracking.GlobalNavAction
@@ -13,20 +14,19 @@ import com.airtouch.pixel.tracking.IntentPredictor
 import com.airtouch.pixel.tracking.ScrollDirection
 import com.airtouch.pixel.tracking.TrackingMode
 import com.airtouch.pixel.tracking.TrackingStateBus
+import kotlin.math.exp
+import kotlin.math.hypot
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * AccessibilityService che:
- * 1) Legge la gerarchia UI attiva (AccessibilityNodeInfo) e cachea i nodi cliccabili.
- * 2) Applica IntentPredictor + MagneticSnapEngine alle coordinate filtrate dal OneEuroFilter.
- * 3) Distingue lettura da intenzione reale di click (dwell adattivo + auto-calibrazione continua).
- * 4) Inietta tap, long-press, scroll e azioni globali (Indietro, Home, Recenti).
+ * AccessibilityService sincronizzato al VSYNC 120Hz del Pixel 10 Pro tramite Choreographer:
+ * 1) Interpola esponenzialmente a 120fps le coordinate a 30fps della fotocamera (zero micro-scatti).
+ * 2) Usa il magnetismo morbido dipendente dalla velocità + feedback aptico leggero sull'aggancio.
+ * 3) Colpisce sempre il centro esatto del pulsante evidenziato (actionCursorX/Y) al momento del click.
  */
 class HandsFreeAccessibilityService : AccessibilityService() {
 
@@ -39,16 +39,29 @@ class HandsFreeAccessibilityService : AccessibilityService() {
     private var cachedTargets: List<SnapTarget> = emptyList()
     private var lastTreeScanMs = 0L
 
-    private var currentCursorX = 540f
-    private var currentCursorY = 1100f
+    private var visualCursorX = 540f
+    private var visualCursorY = 1100f
+    private var actionCursorX = 540f
+    private var actionCursorY = 1100f
     private var lastRawCursorX = 540f
     private var lastRawCursorY = 1100f
+    private var isVisualInitialized = false
+
+    private var lastHapticTargetId: String? = null
     private var dwellTargetId: String? = null
     private var dwellAccumulatedMs = 0f
-    private var lastLoopTickMs = 0L
+    private var lastFrameNanos = 0L
     private var dwellClickFiredForTarget = false
-
+    private var isLoopRunning = false
     private var lastTrackedMode: TrackingMode? = null
+
+    private val vsyncCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!isLoopRunning) return
+            renderVsyncFrame(frameTimeNanos)
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -59,13 +72,13 @@ class HandsFreeAccessibilityService : AccessibilityService() {
         TrackingStateBus.registerGestureHandlers(
             onPinchClick = {
                 serviceScope.launch {
-                    intentPredictor.learnFromConfirmedTap(lastRawCursorX, lastRawCursorY, currentCursorX, currentCursorY)
-                    performTap(currentCursorX, currentCursorY)
+                    intentPredictor.learnFromConfirmedTap(lastRawCursorX, lastRawCursorY, actionCursorX, actionCursorY)
+                    performTap(actionCursorX, actionCursorY)
                 }
             },
             onLongPress = {
                 serviceScope.launch {
-                    performLongPress(currentCursorX, currentCursorY)
+                    performLongPress(actionCursorX, actionCursorY)
                 }
             },
             onScroll = { direction ->
@@ -102,76 +115,140 @@ class HandsFreeAccessibilityService : AccessibilityService() {
     }
 
     private fun startCursorRenderLoop() {
-        serviceScope.launch {
-            lastLoopTickMs = SystemClock.uptimeMillis()
-            while (isActive) {
-                val now = SystemClock.uptimeMillis()
-                val dtMs = (now - lastLoopTickMs).coerceIn(1L, 100L)
-                lastLoopTickMs = now
+        if (isLoopRunning) return
+        isLoopRunning = true
+        lastFrameNanos = 0L
+        Choreographer.getInstance().postFrameCallback(vsyncCallback)
+    }
 
-                val snap = TrackingStateBus.snapshot.value
-                val cfg = TrackingStateBus.settings.value
+    private fun stopCursorRenderLoop() {
+        isLoopRunning = false
+        Choreographer.getInstance().removeFrameCallback(vsyncCallback)
+    }
 
-                if (lastTrackedMode != null && lastTrackedMode != cfg.mode) {
-                    snapEngine.reset()
-                    intentPredictor.reset()
-                    resetDwell()
-                }
-                lastTrackedMode = cfg.mode
-
-                if (snap.isRunning && snap.hasActiveDetection) {
-                    val metrics = resources.displayMetrics
-                    val rawPxX = snap.normalizedX * metrics.widthPixels
-                    val rawPxY = snap.normalizedY * metrics.heightPixels
-                    lastRawCursorX = rawPxX
-                    lastRawCursorY = rawPxY
-
-                    val (adjustedX, adjustedY) = intentPredictor.applyAutoBias(rawPxX, rawPxY)
-                    intentPredictor.recordSample(adjustedX, adjustedY, now / 1000.0)
-                    val radiusPx = cfg.magnetRadiusDp * metrics.density
-
-                    val snapResult = snapEngine.resolve(adjustedX, adjustedY, cachedTargets, radiusPx)
-                    currentCursorX = snapResult.cursorX
-                    currentCursorY = snapResult.cursorY
-
-                    val intent = intentPredictor.assess(
-                        x = adjustedX,
-                        y = adjustedY,
-                        targetBounds = cachedTargets.map { it.id to it.bounds },
-                        magnetRadiusPx = radiusPx,
-                        isSnapped = snapResult.isSnapped,
-                        snappedId = snapResult.lockedTarget?.id
-                    )
-
-                    // Dwell-click attivo SOLO quando la sorgente in uso è lo sguardo (niente doppi click mentre usi il dito)
-                    val allowDwell = cfg.mode == TrackingMode.GAZE ||
-                        (cfg.mode == TrackingMode.HYBRID && snap.activeSource == TrackingMode.GAZE)
-                    val dwellProgress = if (allowDwell && snapResult.lockedTarget != null) {
-                        updateDwellProgress(
-                            targetId = snapResult.lockedTarget.id,
-                            dwellTimeMs = cfg.dwellTimeMs,
-                            dtMs = dtMs,
-                            multiplier = intent.dwellSpeedMultiplier
-                        )
-                    } else {
-                        resetDwell()
-                        0f
-                    }
-
-                    overlayManager.updateCursor(
-                        x = currentCursorX,
-                        y = currentCursorY,
-                        isSnapped = snapResult.isSnapped,
-                        snappedBounds = snapResult.lockedTarget?.bounds,
-                        dwellProgress = dwellProgress,
-                        isPinching = snap.isPinching
-                    )
-                } else {
-                    resetDwell()
-                }
-                delay(16L) // ~60 Hz aggiornamento overlay fluido
-            }
+    private fun renderVsyncFrame(frameTimeNanos: Long) {
+        val dtSec = if (lastFrameNanos == 0L) {
+            1f / 120f
+        } else {
+            ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0.002f, 0.08f)
         }
+        lastFrameNanos = frameTimeNanos
+        val dtMs = (dtSec * 1000f).toLong().coerceAtLeast(1L)
+        val nowMs = SystemClock.uptimeMillis()
+
+        val snap = TrackingStateBus.snapshot.value
+        val cfg = TrackingStateBus.settings.value
+
+        if (lastTrackedMode != null && lastTrackedMode != cfg.mode) {
+            snapEngine.reset()
+            intentPredictor.reset()
+            resetDwell()
+            lastHapticTargetId = null
+        }
+        lastTrackedMode = cfg.mode
+
+        if (!snap.isRunning) {
+            resetDwell()
+            return
+        }
+
+        if (!snap.hasActiveDetection) {
+            resetDwell()
+            lastHapticTargetId = null
+            overlayManager.updateCursor(
+                x = visualCursorX,
+                y = visualCursorY,
+                isSnapped = false,
+                snappedBounds = null,
+                dwellProgress = 0f,
+                isPinching = false,
+                isTrackingActive = false
+            )
+            return
+        }
+
+        val metrics = resources.displayMetrics
+        val rawPxX = snap.normalizedX * metrics.widthPixels
+        val rawPxY = snap.normalizedY * metrics.heightPixels
+        lastRawCursorX = rawPxX
+        lastRawCursorY = rawPxY
+
+        val (adjustedX, adjustedY) = intentPredictor.applyAutoBias(rawPxX, rawPxY)
+        intentPredictor.recordSample(adjustedX, adjustedY, nowMs / 1000.0)
+        val radiusPx = cfg.magnetRadiusDp * metrics.density
+
+        // Stima velocità istantanea per disattivare il magnete durante gli spostamenti veloci
+        val preIntent = intentPredictor.assess(
+            x = adjustedX,
+            y = adjustedY,
+            targetBounds = emptyList(),
+            magnetRadiusPx = radiusPx,
+            isSnapped = false,
+            snappedId = null
+        )
+
+        val snapResult = snapEngine.resolve(
+            rawX = adjustedX,
+            rawY = adjustedY,
+            speedPxPerSec = preIntent.speedPxPerSec,
+            targets = cachedTargets,
+            magnetRadiusPx = radiusPx
+        )
+
+        // Interpolazione elastica a 120Hz: elimina lo scalino dei 30fps della fotocamera senza aggiungere lag
+        if (!isVisualInitialized || hypot(snapResult.visualX - visualCursorX, snapResult.visualY - visualCursorY) > 420f) {
+            visualCursorX = snapResult.visualX
+            visualCursorY = snapResult.visualY
+            isVisualInitialized = true
+        } else {
+            val springAlpha = 1f - exp(-dtSec * 34f)
+            visualCursorX += (snapResult.visualX - visualCursorX) * springAlpha
+            visualCursorY += (snapResult.visualY - visualCursorY) * springAlpha
+        }
+
+        // Il punto di tap colpisce sempre il centro esatto del pulsante agganciato, oppure il cursore libero
+        actionCursorX = if (snapResult.isSnapped) snapResult.actionX else visualCursorX
+        actionCursorY = if (snapResult.isSnapped) snapResult.actionY else visualCursorY
+
+        // Micro-tick aptico sul Pixel 10 Pro quando agganci un nuovo pulsante
+        val lockedId = snapResult.lockedTarget?.id
+        if (lockedId != null && lockedId != lastHapticTargetId) {
+            overlayManager.vibrateTick()
+        }
+        lastHapticTargetId = lockedId
+
+        val intent = intentPredictor.assess(
+            x = adjustedX,
+            y = adjustedY,
+            targetBounds = cachedTargets.map { it.id to it.bounds },
+            magnetRadiusPx = radiusPx,
+            isSnapped = snapResult.isSnapped,
+            snappedId = lockedId
+        )
+
+        val allowDwell = cfg.mode == TrackingMode.GAZE ||
+            (cfg.mode == TrackingMode.HYBRID && snap.activeSource == TrackingMode.GAZE)
+        val dwellProgress = if (allowDwell && lockedId != null) {
+            updateDwellProgress(
+                targetId = lockedId,
+                dwellTimeMs = cfg.dwellTimeMs,
+                dtMs = dtMs,
+                multiplier = intent.dwellSpeedMultiplier
+            )
+        } else {
+            resetDwell()
+            0f
+        }
+
+        overlayManager.updateCursor(
+            x = visualCursorX,
+            y = visualCursorY,
+            isSnapped = snapResult.isSnapped,
+            snappedBounds = snapResult.lockedTarget?.bounds,
+            dwellProgress = dwellProgress,
+            isPinching = snap.isPinching,
+            isTrackingActive = true
+        )
     }
 
     private fun updateDwellProgress(
@@ -190,8 +267,8 @@ class HandsFreeAccessibilityService : AccessibilityService() {
         val progress = (dwellAccumulatedMs / dwellTimeMs.coerceAtLeast(350L)).coerceIn(0f, 1f)
         if (progress >= 1f && !dwellClickFiredForTarget) {
             dwellClickFiredForTarget = true
-            intentPredictor.learnFromConfirmedTap(lastRawCursorX, lastRawCursorY, currentCursorX, currentCursorY)
-            performTap(currentCursorX, currentCursorY)
+            intentPredictor.learnFromConfirmedTap(lastRawCursorX, lastRawCursorY, actionCursorX, actionCursorY)
+            performTap(actionCursorX, actionCursorY)
         }
         return progress
     }
@@ -251,14 +328,14 @@ class HandsFreeAccessibilityService : AccessibilityService() {
     }
 
     private fun performTap(x: Float, y: Float) {
-        overlayManager.triggerClickPulse()
+        overlayManager.triggerClickPulse(heavy = false)
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 48L)
         dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
     private fun performLongPress(x: Float, y: Float) {
-        overlayManager.triggerClickPulse()
+        overlayManager.triggerClickPulse(heavy = true)
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 620L)
         dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
@@ -306,6 +383,7 @@ class HandsFreeAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        stopCursorRenderLoop()
         serviceScope.cancel()
         overlayManager.detach()
         TrackingStateBus.clearGestureHandlers()

@@ -15,20 +15,16 @@ data class HandFrameOutput(
 )
 
 /**
- * Estrae comandi affidabili dai landmark MediaPipe HandLandmarker.
- * Riceve un frame GIA' raddrizzato in verticale e specchiato (selfie) da VisionTrackingService:
- * - x=0 è il lato sinistro dello schermo, x=1 è il lato destro.
- * - y=0 è in alto, y=1 è in basso.
- *
- * Ottimizzazioni per precisione reale sul Pixel 10 Pro:
- * 1) Pinch Anchor: quando pollice e indice si avvicinano, il cursore viene ancorato
- *    per evitare che il gesto di click trascini il puntatore fuori dal pulsante.
- * 2) Area attiva ergonomica con deadzone anti-tremolio.
- * 3) Scroll in aria solo con movimento ampio e deciso del polso (niente falsi scroll).
+ * Estrae comandi ultra-precisi dai landmark MediaPipe HandLandmarker su frame raddrizzato e specchiato:
+ * 1) Knuckle Anchor (Landmark 5 + 9, nocche indice/medio): resta IMMOBILE al millimetro mentre
+ *    pollice (4) e punta indice (8) si chiudono per il pinch (zero spostamento del cursore durante il click!).
+ * 2) Zona ergonomica selfie ribassata (centerY = 0.58): copre tutto lo schermo senza alzare il braccio.
+ * 3) Rilevamento pinch istantaneo anche per tap rapidissimi da 1 singolo frame (30ms) con anti-rimbalzo.
  */
 class HandGestureProcessor {
     private var wasPinching = false
     private var pinchStartMs = 0L
+    private var lastTapTimeMs = 0L
     private var longPressFired = false
     private var lastScrollTimeMs = 0L
     private var prevWristX = 0.5f
@@ -63,25 +59,32 @@ class HandGestureProcessor {
 
         val wrist = hand[0]
         val thumbTip = hand[4]
+        val indexMcp = hand[5]
         val indexTip = hand[8]
         val middleMcp = hand[9]
 
-        // Normalizzazione rispetto alla lunghezza del palmo (invariante alla distanza)
+        // Scala palmare invariante alla distanza dalla fotocamera frontale
         val palmScale = hypot(middleMcp.x() - wrist.x(), middleMcp.y() - wrist.y()).coerceAtLeast(0.05f)
         val pinchDist = hypot(thumbTip.x() - indexTip.x(), thumbTip.y() - indexTip.y()) / palmScale
 
-        // Mappatura ergonomica sul frame già raddrizzato e specchiato
-        val gain = sensitivity.coerceIn(0.6f, 2.0f)
-        val mappedX = (0.5f + ((indexTip.x() - 0.50f) / 0.44f) * 0.5f * gain).coerceIn(0f, 1f)
-        val mappedY = (0.5f + ((indexTip.y() - 0.50f) / 0.42f) * 0.5f * gain).coerceIn(0f, 1f)
+        // Punto guida sulle nocche (5 + 9): non subisce alcuna flessione quando pieghi l'indice per il pinch!
+        val knuckleX = indexMcp.x() * 0.72f + middleMcp.x() * 0.28f
+        val knuckleY = indexMcp.y() * 0.72f + middleMcp.y() * 0.28f
 
-        // Deadzone anti-tremolio per dito fermo
+        // Finestra ergonomica centrata dove la mano riposa naturalmente davanti al petto/mento
+        val gain = sensitivity.coerceIn(0.6f, 2.2f)
+        val normDx = ((knuckleX - 0.50f) / 0.34f) * gain
+        val normDy = ((knuckleY - 0.58f) / 0.30f) * gain
+        val mappedX = (0.5f + normDx * 0.5f).coerceIn(0f, 1f)
+        val mappedY = (0.5f + normDy * 0.5f).coerceIn(0f, 1f)
+
+        // Micro-deadzone leggera (solo contro rumore sensore a mano ferma, zero ritardo in movimento)
         val moveDist = hypot(mappedX - lastStableX, mappedY - lastStableY)
-        val rawPointerX = if (moveDist > 0.0055f) mappedX else lastStableX
-        val rawPointerY = if (moveDist > 0.0055f) mappedY else lastStableY
+        val rawPointerX = if (moveDist > 0.0022f) mappedX else lastStableX
+        val rawPointerY = if (moveDist > 0.0022f) mappedY else lastStableY
 
-        // Pinch Anchor: blocca leggermente la mira quando le dita si avvicinano per cliccare
-        val approachingPinch = pinchDist < 0.54f
+        // Pre-pinch Freeze: congela le coordinate appena pollice e indice iniziano ad avvicinarsi
+        val approachingPinch = pinchDist < 0.46f
         if (approachingPinch && !isAnchored) {
             anchoredX = lastStableX
             anchoredY = lastStableY
@@ -97,8 +100,8 @@ class HandGestureProcessor {
             lastStableY = rawPointerY
         }
 
-        // Isteresi pinch: aggancia a 0.33, rilascia oltre 0.47
-        val isPinching = if (wasPinching) pinchDist < 0.47f else pinchDist < 0.33f
+        // Isteresi pinch rapida e netta
+        val isPinching = if (wasPinching) pinchDist < 0.43f else pinchDist < 0.31f
 
         var triggerTap = false
         var triggerLongPress = false
@@ -106,20 +109,22 @@ class HandGestureProcessor {
         if (isPinching && !wasPinching) {
             pinchStartMs = timestampMs
             longPressFired = false
-        } else if (isPinching && !longPressFired && (timestampMs - pinchStartMs) > 680L) {
+        } else if (isPinching && !longPressFired && (timestampMs - pinchStartMs) > 640L) {
             triggerLongPress = true
             longPressFired = true
         } else if (!isPinching && wasPinching && !longPressFired) {
             val holdMs = timestampMs - pinchStartMs
-            if (holdMs in 60L..679L) {
+            // Accetta anche tap velocissimi da 1 frame (30ms) evitando doppi click involontari
+            if (holdMs <= 640L && (timestampMs - lastTapTimeMs) > 190L) {
                 triggerTap = true
+                lastTapTimeMs = timestampMs
             }
         }
         wasPinching = isPinching
 
-        // Swipe in aria solo con mano ben aperta e spostamento deciso (evita scroll accidentali)
+        // Swipe in aria solo con mano aperta e movimento deciso
         var scrollDirection: ScrollDirection? = null
-        if (!approachingPinch && hasPrevWrist && (timestampMs - lastScrollTimeMs) > 820L) {
+        if (!approachingPinch && hasPrevWrist && (timestampMs - lastScrollTimeMs) > 800L) {
             val dx = wrist.x() - prevWristX
             val dy = wrist.y() - prevWristY
             val threshold = 0.16f
@@ -127,7 +132,6 @@ class HandGestureProcessor {
                 scrollDirection = if (dy < 0) ScrollDirection.DOWN else ScrollDirection.UP
                 lastScrollTimeMs = timestampMs
             } else if (abs(dx) > threshold * 1.2f && abs(dx) > abs(dy) * 1.6f) {
-                // Frame già specchiato: muovere la mano a destra (dx > 0) scorre verso sinistra
                 scrollDirection = if (dx > 0) ScrollDirection.LEFT else ScrollDirection.RIGHT
                 lastScrollTimeMs = timestampMs
             }
